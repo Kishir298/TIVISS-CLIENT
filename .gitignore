@@ -73,3 +73,13 @@ config/*.lan.yaml
 tls/
 var/
 secrets/
+
+# Local security-client state (never commit device material)
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+policy.json
+client.json
+quarantine/
+staging/
+downloads/

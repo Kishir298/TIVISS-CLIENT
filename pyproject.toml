@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tiviss-client"
-version = "0.1.0"
-description = "T.I.V.I.S.S. client library: device-side transport, protocol and security client for the R.I.S.A.R.M.S. ecosystem"
+version = "0.2.0"
+description = "T.I.V.I.S.S. client library: device-side security client for the R.I.S.A.R.M.S. ecosystem"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
