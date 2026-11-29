@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from tiviss_client.events import SecurityEventQueue, redact
@@ -37,13 +39,18 @@ def test_enqueue_and_flush(tmp_path):
     assert {event["event_id"] for event in payload["events"]} == {first, second}
 
 
-def test_transport_failure_keeps_events(tmp_path):
-    queue = SecurityEventQueue(tmp_path / "events.db")
+def test_transport_failure_keeps_events_and_schedules_backoff(tmp_path):
+    queue = SecurityEventQueue(tmp_path / "events.db", backoff_base=10.0, jitter=lambda: 0.0)
     queue.enqueue("policy.missing", "warning")
+    before = time.time()
     result = queue.flush(DownTransport())
     assert result.failed == 1
     assert queue.count() == 1
-    assert queue.pending()[0].attempts == 1
+    # Not eligible again immediately: the retry is deferred with jittered
+    # exponential backoff instead of hammering a failing server.
+    assert queue.pending() == []
+    next_at = queue.next_attempt_at()
+    assert next_at is not None and next_at >= before + 10.0
 
 
 def test_queue_is_bounded_and_reports_drops(tmp_path):

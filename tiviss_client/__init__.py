@@ -7,7 +7,8 @@ and quarantine with authorized release.
 """
 
 from .config import ClientConfig, ConfigError, load_config
-from .events import SecurityEventQueue
+from .events import SecurityEventQueue, backoff_delay
+from .health import HealthFlushResult, HealthReport, HealthReportQueue
 from .integrity import TransferClient, TransferError
 from .policy import (
     PolicyBundle,
@@ -33,6 +34,10 @@ __all__ = [
     "__version__",
     "ArtifactDecision",
     "AuthenticationError",
+    "HealthFlushResult",
+    "HealthReport",
+    "HealthReportQueue",
+    "backoff_delay",
     "ClamAVScanner",
     "ClientConfig",
     "ConfigError",

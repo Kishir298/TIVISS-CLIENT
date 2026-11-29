@@ -16,10 +16,12 @@ strings are truncated.  Secrets must never reach the event log.
 from __future__ import annotations
 
 import json
+import random
 import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -96,6 +98,23 @@ class SecurityEvent:
         }
 
 
+def backoff_delay(
+    attempts: int,
+    *,
+    base: float = 30.0,
+    cap: float = 3600.0,
+    jitter: Callable[[], float] | None = None,
+) -> float:
+    """Exponential backoff with additive jitter, capped.
+
+    ``attempts`` is the post-failure count (1-based).  Jitter stays within one
+    base interval so a fleet of devices does not retry in lockstep.
+    """
+    draw = (jitter or random.random)()
+    exponent = max(0, attempts - 1)
+    return min(cap, base * (2**exponent)) + (draw * base)
+
+
 @dataclass(frozen=True)
 class FlushResult:
     sent: int = 0
@@ -118,6 +137,9 @@ class SecurityEventQueue:
         max_events: int = 2000,
         max_attempts: int = 8,
         device_id: str = "",
+        backoff_base: float = 30.0,
+        backoff_cap: float = 3600.0,
+        jitter: Callable[[], float] | None = None,
     ) -> None:
         if max_events <= 0:
             raise ValueError("max_events must be > 0")
@@ -127,6 +149,9 @@ class SecurityEventQueue:
         self.max_events = max_events
         self.max_attempts = max_attempts
         self.device_id = device_id
+        self.backoff_base = float(backoff_base)
+        self.backoff_cap = float(backoff_cap)
+        self._jitter = jitter or random.random
         self._lock = threading.RLock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(self.path, check_same_thread=False)
@@ -141,7 +166,8 @@ class SecurityEventQueue:
               occurred_at REAL NOT NULL,
               details TEXT NOT NULL,
               attempts INTEGER NOT NULL DEFAULT 0,
-              created_at REAL NOT NULL
+              created_at REAL NOT NULL,
+              next_attempt_at REAL NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS dead_events(
               event_id TEXT PRIMARY KEY,
@@ -155,6 +181,14 @@ class SecurityEventQueue:
             );
             """
         )
+        columns = {
+            row["name"]
+            for row in self._db.execute("PRAGMA table_info(events)").fetchall()
+        }
+        if "next_attempt_at" not in columns:
+            self._db.execute(
+                "ALTER TABLE events ADD COLUMN next_attempt_at REAL NOT NULL DEFAULT 0"
+            )
         self._db.execute(
             "INSERT OR IGNORE INTO meta(key,value) VALUES('dropped',0)"
         )
@@ -234,10 +268,32 @@ class SecurityEventQueue:
             return []
         with self._lock:
             rows = self._db.execute(
-                "SELECT * FROM events ORDER BY created_at ASC, rowid ASC LIMIT ?",
-                (limit,),
+                "SELECT * FROM events WHERE next_attempt_at<=? "
+                "ORDER BY created_at ASC, rowid ASC LIMIT ?",
+                (time.time(), limit),
             ).fetchall()
         return [self._row_to_event(row) for row in rows]
+
+    def next_attempt_at(self) -> float | None:
+        """Earliest time a queued event becomes eligible for another try."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT MIN(next_attempt_at) FROM events"
+            ).fetchone()
+        return None if row is None or row[0] is None else float(row[0])
+
+    def _backoff_delay(self, attempts: int) -> float:
+        """Exponential backoff with jitter, capped at ``backoff_cap``.
+
+        ``attempts`` is the post-failure attempt count (1-based).  Jitter is
+        additive and bounded by one base interval so retries do not stampede.
+        """
+        return backoff_delay(
+            attempts,
+            base=self.backoff_base,
+            cap=self.backoff_cap,
+            jitter=self._jitter,
+        )
 
     def dead_letters(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -315,6 +371,15 @@ class SecurityEventQueue:
                 self._db.execute(
                     "UPDATE events SET attempts=attempts+1 WHERE event_id=?", (event_id,)
                 )
+                row = self._db.execute(
+                    "SELECT attempts FROM events WHERE event_id=?", (event_id,)
+                ).fetchone()
+                if row is not None:
+                    delay = self._backoff_delay(int(row["attempts"]))
+                    self._db.execute(
+                        "UPDATE events SET next_attempt_at=? WHERE event_id=?",
+                        (time.time() + delay, event_id),
+                    )
             if dropped:
                 self._db.execute("UPDATE meta SET value=0 WHERE key='dropped'")
             self._db.execute(
@@ -333,6 +398,15 @@ class SecurityEventQueue:
                 self._db.execute(
                     "UPDATE events SET attempts=attempts+1 WHERE event_id=?", (event_id,)
                 )
+                row = self._db.execute(
+                    "SELECT attempts FROM events WHERE event_id=?", (event_id,)
+                ).fetchone()
+                if row is not None:
+                    delay = self._backoff_delay(int(row["attempts"]))
+                    self._db.execute(
+                        "UPDATE events SET next_attempt_at=? WHERE event_id=?",
+                        (time.time() + delay, event_id),
+                    )
             self._db.execute(
                 "DELETE FROM events WHERE attempts>=?", (self.max_attempts,)
             )
@@ -352,6 +426,7 @@ class SecurityEventQueue:
 
 __all__ = [
     "EVENTS_PATH",
+    "backoff_delay",
     "FlushResult",
     "SCHEMA_VERSION",
     "SEVERITIES",
